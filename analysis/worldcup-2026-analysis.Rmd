@@ -1,0 +1,219 @@
+---
+title: "2026 FIFA World Cup — Countries, Players and Scores"
+author: "SICSS Summer 2026"
+output: 
+  github_document:
+    toc: true
+    toc_depth: 2
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.width = 8, fig.height = 5)
+library(tidyverse)
+library(rvest)
+library(countrycode)
+library(ggplot2)
+```
+
+## Purpose
+
+This R Markdown analyzes freely available information about the 2026 FIFA World Cup (scraping Wikipedia if a direct CSV isn't available). It:
+
+- Finds an online dataset (or scrapes Wikipedia) with statistics about the 2026 FIFA World Cup.
+- Processes the data using tidyverse and produces a summary table with available countries, players, and scores.
+- Produces two visualizations:
+  1. A bar chart showing counts (for example, number of qualified teams by confederation).
+  2. A color-coded visualization where each country is given a distinct color.
+
+> Note: Wikipedia pages for the tournament update as the event progresses. This R Markdown tries to find tables on the official Wikipedia pages and will gracefully inform you if a particular table (for players/scores) isn't available yet.
+
+## 1. Fetch tables from Wikipedia
+
+We'll try a few candidate Wikipedia pages and pick the first table that looks like teams/players/scores.
+
+```{r fetch-wiki}
+wiki_pages <- c(
+  "https://en.wikipedia.org/wiki/2026_FIFA_World_Cup",
+  "https://en.wikipedia.org/wiki/2026_FIFA_World_Cup_qualification",
+  "https://en.wikipedia.org/wiki/2026_FIFA_World_Cup_statistics"
+)
+
+find_tables <- function(url) {
+  tryCatch({
+    page <- read_html(url)
+    tables <- page %>% html_nodes("table") %>% html_table(fill = TRUE)
+    tibble(url = url, table_index = seq_along(tables), table = tables)
+  }, error = function(e) tibble(url = url, table_index = integer(), table = list()))
+}
+
+all_tables <- map_dfr(wiki_pages, find_tables)
+
+# Heuristic: find tables containing a column with "Team" or "Country" or "Nation"
+has_countries <- function(tbl) {
+  cols <- names(tbl)
+  any(str_detect(cols, regex("Team|Country|Nation|Team\.|Country\.|Team name", ignore_case = TRUE))) |
+    any(map_lgl(tbl, ~ any(str_detect(as.character(.x), regex("^[A-Z][a-z]+|United|Republic|Kingdom|USA|Mexico|Canada", ignore_case = TRUE)))))
+}
+
+candidate_tables <- all_tables %>%
+  mutate(is_country = map_lgl(table, ~ if(length(.)==0) FALSE else has_countries(.))) %>%
+  filter(is_country)
+
+candidate_tables_count <- nrow(candidate_tables)
+
+if (candidate_tables_count == 0) {
+  message("No obvious 'teams' table found on the candidate Wikipedia pages. The script will still show fallback example data and instructions.")
+}
+
+# Pick the first candidate teams table if available
+teams_tbl <- if (candidate_tables_count > 0) {
+  candidate_tables$table[[1]] %>% as_tibble()
+} else {
+  tibble(Team = character(), Confederation = character())
+}
+
+teams_preview <- teams_tbl %>% slice_head(n = 10)
+teams_preview
+```
+
+## 2. Clean and summarize countries (teams)
+
+```{r clean-teams}
+if (nrow(teams_tbl) == 0) {
+  teams <- tibble(
+    Team = c("Exampleland", "Samplestan"),
+    Confederation = c("UEFA", "CONCACAF")
+  )
+  note <- "Using fallback example data because no teams table was found."
+} else {
+  # Try to find a sensible team and confederation column names
+  col_names <- names(teams_tbl)
+  team_col <- col_names[str_which(col_names, regex("Team|Country|Nation|Team name", ignore_case = TRUE))][1]
+  conf_col <- col_names[str_which(col_names, regex("Confederation|Region|Zone|Association|Confederación|Confederatie", ignore_case = TRUE))][1]
+
+  teams <- teams_tbl %>%
+    rename_with(~ c("Team" = team_col)[names(.) == team_col], .cols = all_of(team_col)) %>%
+    { if (!is.na(conf_col)) rename_with(., ~ c("Confederation" = conf_col)[names(.) == conf_col], .cols = all_of(conf_col)) else . } %>%
+    rename_with(~ ifelse(. == team_col, "Team", .)) %>%
+    rename_with(~ ifelse(. == conf_col, "Confederation", .)) %>%
+    select(any_of(c("Team", "Confederation"))) %>%
+    mutate(Team = str_trim(Team))
+  note <- "Teams table parsed from Wikipedia page. Column names have been heuristically detected."
+}
+
+teams <- teams %>%
+  mutate(
+    iso3 = countrycode(Team, origin = 'country.name', destination = 'iso3c'),
+    iso2 = countrycode(Team, origin = 'country.name', destination = 'iso2c')
+  )
+
+teams_summary <- teams %>%
+  group_by(Confederation) %>%
+  summarize(n_teams = n(), teams = paste(na.omit(Team), collapse = ", "), .groups = 'drop') %>%
+  arrange(desc(n_teams))
+
+note
+```
+
+## 3. Players and scores (best-effort)
+
+This analysis will try to find player-level scoring tables (top scorers) on the statistics page. If not present yet, it will show an informative message.
+
+```{r players-scores}
+players_candidates <- all_tables %>%
+  mutate(has_player = map_lgl(table, ~ {
+    if (length(.) == 0) return(FALSE)
+    cols <- names(.);
+    any(str_detect(cols, regex("Player|Name|Goals|Gls|Score|Top scorers", ignore_case = TRUE)))
+  })) %>%
+  filter(has_player)
+
+if (nrow(players_candidates) == 0) {
+  players_tbl <- tibble(Player = character(), Team = character(), Goals = integer())
+  players_note <- "No player/goal table found on the candidate pages."
+} else {
+  players_tbl <- players_candidates$table[[1]] %>% as_tibble()
+  # Try to pick sensible columns
+  coln <- names(players_tbl)
+  player_col <- coln[str_which(coln, regex("Player|Name", ignore_case = TRUE))][1]
+  goals_col <- coln[str_which(coln, regex("Goals|Gls|Goals scored|Score", ignore_case = TRUE))][1]
+  team_col <- coln[str_which(coln, regex("Team|Country|Nation", ignore_case = TRUE))][1]
+
+  players_tbl <- players_tbl %>%
+    rename_with(~ ifelse(. == player_col, "Player", .)) %>%
+    rename_with(~ ifelse(. == goals_col, "Goals", .)) %>%
+    rename_with(~ ifelse(. == team_col, "Team", .)) %>%
+    select(any_of(c("Player", "Team", "Goals"))) %>%
+    mutate(Goals = as.numeric(Goals))
+  players_note <- "Player/goal table parsed from Wikipedia."
+}
+
+players_note
+```
+
+## 4. Create the requested table (countries, players, scores)
+
+We'll make a combined summary table showing available information. If player-level data isn't available, the table will show team-level info only.
+
+```{r combined-table}
+combined <- teams %>%
+  left_join(players_tbl %>% select(Team, Goals) %>% group_by(Team) %>% summarize(total_goals = sum(Goals, na.rm = TRUE)), by = "Team") %>%
+  select(Team, Confederation, iso3, total_goals)
+
+# Nicely format the table
+combined_display <- combined %>%
+  arrange(desc(total_goals)) %>%
+  mutate(total_goals = if_else(is.na(total_goals), 0, total_goals))
+
+knitr::kable(combined_display, caption = "Teams and available scoring information (if any)")
+```
+
+## 5. Visualization A — Bar chart (teams by confederation)
+
+```{r viz-bar}
+viz_data <- teams %>%
+  count(Confederation, name = "n") %>%
+  mutate(Confederation = if_else(is.na(Confederation) | Confederation == "", "Unknown", Confederation))
+
+ggplot(viz_data, aes(x = reorder(Confederation, -n), y = n, fill = Confederation)) +
+  geom_col(show.legend = FALSE) +
+  labs(x = "Confederation", y = "Number of teams", title = "Qualified teams by confederation (2026)") +
+  theme_minimal() +
+  scale_fill_brewer(palette = "Set2")
+```
+
+## 6. Visualization B — Color-coded chart by country
+
+We'll assign each country a distinct color and plot the number of goals (if available) or just show presence.
+
+```{r viz-countries}
+# Assign colors per country (distinct hues)
+country_palette <- function(n) scales::hue_pal()(n)
+
+plot_df <- combined_display %>%
+  mutate(present = if_else(total_goals > 0, "has_goals", "no_goals")) %>%
+  mutate(color = country_palette(n()))
+
+# If there are no countries, plot a placeholder
+if (nrow(plot_df) == 0) {
+  plot.new(); text(0.5,0.5, "No country data available to plot")
+} else {
+  ggplot(plot_df, aes(x = reorder(Team, -total_goals), y = total_goals, fill = Team)) +
+    geom_col(show.legend = FALSE) +
+    scale_fill_manual(values = setNames(plot_df$color, plot_df$Team)) +
+    labs(x = "Team", y = "Total goals (if available)", title = "Teams colored individually") +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+}
+```
+
+## Notes and next steps
+
+- If the specific player/score tables are not present on Wikipedia yet, re-run this document as the tournament progresses.
+- You can replace the Wikipedia-scraping step with a direct CSV by setting `teams_tbl <- readr::read_csv("<URL to CSV>")`.
+
+Session info:
+
+```{r session}
+sessionInfo()
+```
